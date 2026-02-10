@@ -1,0 +1,7 @@
+& ".\.venv\Scripts\python.exe" ".\pqc_real.py" $OUT `
+  --profiles ".\profiles.yaml" `
+  --bound-dir ".\testcases_outer_classic\case_rsa" `
+  --chain-store $STORE `
+  --chain-openssl $OPENSSL `
+  --openssl-modules-dir $MOD `
+  --openssl-extra-path "C:\msys64\ucrt64\bin"
