@@ -5,7 +5,9 @@
 # 체인 구조
 #   Root CA
 #     -> Classic Intermediate CA
-#         -> classic leaf, catalyst leaf, bound leaf, chameleon base leaf
+#         -> classic leaf, bound leaf, chameleon base leaf
+#     -> Catalyst Intermediate CA
+#         -> catalyst leaf
 #     -> PQC Intermediate CA  PQC SPKI, classic signature by Root
 #         -> chameleon delta leaf  PQC signature by PQC Intermediate
 #         -> bound peer PQC leaf   PQC signature by PQC Intermediate
@@ -361,6 +363,7 @@ def build_classic_ca_cert_crypto(
     serial: int,
     not_before: datetime,
     not_after: datetime,
+    extra_exts: Optional[List[cx509.ExtensionType]] = None,
 ) -> bytes:
     subject = cx_name(subject_cn)
     issuer = cx_name(issuer_cn)
@@ -390,6 +393,9 @@ def build_classic_ca_cert_crypto(
         )
         .add_extension(cx509.SubjectKeyIdentifier.from_public_key(subject_key.public_key()), critical=False)
     )
+
+    for ext in extra_exts or []:
+        builder = builder.add_extension(ext, critical=False)
 
     if is_selfsigned:
         builder = builder.add_extension(
@@ -830,13 +836,16 @@ def build_dcd_value_for_delta(delta_der: bytes) -> bytes:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", required=True, choices=["rsa", "ecdsa"])
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default=None, help="출력 폴더. 생략 시 .\\testcases_outer_classic\\case_<mode>")
 
     ap.add_argument("--openssl", default="openssl")
     ap.add_argument("--openssl-modules-dir", default=None)
     ap.add_argument("--openssl-extra-path", default=None)
 
     args = ap.parse_args()
+
+    if not args.out:
+        args.out = os.path.join(".", "testcases_outer_classic", f"case_{args.mode}")
 
     ossl = OpenSSLContext(
         openssl_path=args.openssl,
@@ -890,62 +899,34 @@ def main() -> None:
     save_cert_der_and_pem(os.path.join(store_dir, "01_classic_intermediate"), classic_int_der)
     write_private_key_pem(os.path.join(key_dir, "01_classic_intermediate_key.pem"), classic_int_key)
 
-    # 2.5) PQC-capable Classic Intermediate CA (same Subject as classic intermediate)
-    # - 목적: Catalyst altSignatureValue는 issuer의 PQC SPKI로 검증되어야 하므로,
-    #         classic intermediate와 동일한 Subject DN을 가지되 PQC SPKI를 가진 intermediate를 추가 생성한다.
-    # - 주의: Subject가 동일하므로 chain-store에 issuer가 2개 존재한다.
-    #         체인 검증 로직에서 leaf의 signatureAlgorithm에 맞춰 issuer 후보를 선택해야 한다.
-    classic_int_pqc_key_path = os.path.join(key_dir, "01_classic_intermediate_pqc_key.pem")
+    # 2.5) Catalyst Intermediate CA
+    # - base signature는 classic key가 담당한다.
+    # - leaf altSignatureValue 검증용 PQC issuer key는 same issuer cert의 catalyst_alt_spki 확장으로 제공한다.
+    catalyst_int_key = gen_classic_key(args.mode)
+    catalyst_int_cn = f"{base_cn}-CATALYST-INT"
+    catalyst_int_pqc_key_path = os.path.join(key_dir, "02_catalyst_intermediate_alt_key.pem")
     with tempfile.TemporaryDirectory(prefix="pqc_chain_") as td:
-        classic_int_pqc_key_tmp, classic_int_pqc_spki_der = openssl_gen_pqc_key_and_spki(ossl, td, "classic_int_pqc")
-        # persist PQC private key into chain_store/keys
-        with open(classic_int_pqc_key_tmp, "rb") as fsrc:
-            save(classic_int_pqc_key_path, fsrc.read())
+        catalyst_int_pqc_key_tmp, catalyst_int_pqc_spki_der = openssl_gen_pqc_key_and_spki(ossl, td, "catalyst_int_alt")
+        with open(catalyst_int_pqc_key_tmp, "rb") as fsrc:
+            save(catalyst_int_pqc_key_path, fsrc.read())
 
-        root_cert = cx509.load_der_x509_certificate(root_der)
-        root_ski = root_cert.extensions.get_extension_for_class(cx509.SubjectKeyIdentifier).value.digest
-        # PQC intermediate should use the SAME SKI as classic intermediate
-        # so that AKI in leaf certs (pointing to classic int's SKI) can match
-        classic_int_cert = cx509.load_der_x509_certificate(classic_int_der)
-        classic_int_pqc_ski = classic_int_cert.extensions.get_extension_for_class(cx509.SubjectKeyIdentifier).value.digest
-
-        ext_basic_pqc = x509.Extension({
-            "extn_id": "basic_constraints",
-            "critical": True,
-            "extn_value": x509.BasicConstraints({"ca": True, "path_len_constraint": 0}),
-        })
-        ext_ku_pqc = x509.Extension({
-            "extn_id": "key_usage",
-            "critical": True,
-            "extn_value": x509.KeyUsage({"digital_signature", "key_cert_sign", "crl_sign"}),
-        })
-        ext_ski_pqc = x509.Extension({
-            "extn_id": OID_EXT_SKI,
-            "critical": False,
-            "extn_value": core.OctetString(classic_int_pqc_ski),
-        })
-        ext_aki_pqc = x509.Extension({
-            "extn_id": OID_EXT_AKI,
-            "critical": False,
-            "extn_value": x509.AuthorityKeyIdentifier({
-                "key_identifier": root_ski,
-                "authority_cert_issuer": None,
-                "authority_cert_serial_number": None,
-            }),
-        })
-
-        classic_int_pqc_der = build_asn1_cert_classic_signed(
-            mode=args.mode,
-            issuer_name=x509.Name.build({"common_name": root_cn}),
+        catalyst_alt_spki_ext = cx509.UnrecognizedExtension(
+            ObjectIdentifier(OID_CAT_ALT_SPKI),
+            bytes(catalyst_int_pqc_spki_der),
+        )
+        catalyst_int_der = build_classic_ca_cert_crypto(
+            subject_cn=catalyst_int_cn,
+            issuer_cn=root_cn,
+            subject_key=catalyst_int_key,
             issuer_key=root_key,
-            subject_name=x509.Name.build({"common_name": classic_int_cn}),
-            subject_spki_der=classic_int_pqc_spki_der,
-            serial=int.from_bytes(os.urandom(16), "big") >> 1,
+            is_selfsigned=False,
+            serial=cx509.random_serial_number(),
             not_before=not_before,
             not_after=not_after,
-            extensions=[ext_basic_pqc, ext_ku_pqc, ext_ski_pqc, ext_aki_pqc],
+            extra_exts=[catalyst_alt_spki_ext],
         )
-        save_cert_der_and_pem(os.path.join(store_dir, "01_classic_intermediate_pqc"), classic_int_pqc_der)
+        save_cert_der_and_pem(os.path.join(store_dir, "02_catalyst_intermediate"), catalyst_int_der)
+        write_private_key_pem(os.path.join(key_dir, "02_catalyst_intermediate_key.pem"), catalyst_int_key)
 
 
     # 3) PQC Intermediate CA
@@ -1007,10 +988,10 @@ def main() -> None:
             not_after=not_after,
             extensions=[ext_basic, ext_ku, ext_ski, ext_aki],
         )
-        save_cert_der_and_pem(os.path.join(store_dir, "02_pqc_intermediate"), pqc_int_der)
+        save_cert_der_and_pem(os.path.join(store_dir, "03_pqc_intermediate"), pqc_int_der)
 
         with open(pqc_int_key_path, "rb") as f:
-            save(os.path.join(key_dir, "02_pqc_intermediate_key.pem"), f.read())
+            save(os.path.join(key_dir, "03_pqc_intermediate_key.pem"), f.read())
 
         # 4) Leaf classic 키, classic leaf
         leaf_key = gen_classic_key(args.mode)
@@ -1068,10 +1049,10 @@ def main() -> None:
         # 8) Catalyst leaf
         cat_der = build_catalyst_leaf(
             ossl=ossl,
-            issuer_cert_der=classic_int_der,
-            issuer_key=classic_int_key,
+            issuer_cert_der=catalyst_int_der,
+            issuer_key=catalyst_int_key,
             classic_leaf_key=leaf_key,
-            pqc_issuer_key_path=classic_int_pqc_key_path,
+            pqc_issuer_key_path=catalyst_int_pqc_key_path,
             pqc_leaf_spki_der=pqc_leaf_spki_der,
             cn=f"{base_cn}-CAT",
             not_before=not_before,

@@ -9,6 +9,8 @@ import re
 import base64
 import hashlib
 import argparse
+import subprocess
+import tempfile
 
 from asn1crypto import core, pem, x509
 
@@ -37,6 +39,7 @@ def _is_under_dir(path: str, parent: str) -> bool:
 def run_chain_verify_openssl_if_enabled(
     det: List[str],
     leaf_cert_der: bytes,
+    verify_label: str,
     chain_store_dir: Optional[str],
     allow_selfsigned_leaf: bool,
     max_depth: int,
@@ -54,11 +57,11 @@ def run_chain_verify_openssl_if_enabled(
     show_chain: bool = False,
 ) -> bool:
     if not chain_store_dir:
-        det.append("[CHAIN] SKIP chain-store 미설정")
+        det.append(f"[CHAIN] {verify_label}: SKIP chain-store 미설정")
         return True
 
     if pqc_chain_verify_openssl is None:
-        det.append("[CHAIN] FAIL pqc_chain_verify_openssl import 실패")
+        det.append(f"[CHAIN] {verify_label}: FAIL pqc_chain_verify_openssl import 실패")
         return False
 
     res = pqc_chain_verify_openssl.verify_chain_openssl(
@@ -83,7 +86,10 @@ def run_chain_verify_openssl_if_enabled(
     if show_chain:
         det.extend(res.details)
     else:
-        det.append(f"[CHAIN] verify summary: status={res.status} ok={'YES' if res.ok else 'NO'}")
+        det.append(
+            f"[CHAIN] {verify_label}: status={res.status} ok={'YES' if res.ok else 'NO'} "
+            f"provider={res.provider_used}"
+        )
 
     return res.ok
 
@@ -570,6 +576,22 @@ def _unwrap_extn_bitstring_payload(value_octets: bytes) -> Optional[bytes]:
         return None
 
 
+def _is_ca_certificate(exts: List[ExtItem]) -> bool:
+    e_basic = _find_ext_first(exts, ["2.5.29.19"])
+    if e_basic is None:
+        return False
+    if isinstance(e_basic.value_octets, dict):
+        return bool(e_basic.value_octets.get("ca"))
+    try:
+        basic = x509.BasicConstraints.load(_maybe_unwrap_der_container(e_basic.value_octets), strict=False)
+        native = basic.native or {}
+        if isinstance(native, dict):
+            return bool(native.get("ca"))
+    except Exception:
+        return False
+    return False
+
+
 def _extract_catalyst_info(exts: List[ExtItem], prof: Profiles, det: List[str]) -> Tuple[bool, CatalystInfo]:
     o_spki = prof.ext_oids.get("catalyst_alt_spki", [])
     o_alg = prof.ext_oids.get("catalyst_alt_sigalg", [])
@@ -587,6 +609,15 @@ def _extract_catalyst_info(exts: List[ExtItem], prof: Profiles, det: List[str]) 
     det.append("[FEAT] catalyst 감지")
 
     if e_alg is None or e_val is None:
+        if e_spki is not None and e_alg is None and e_val is None and _is_ca_certificate(exts):
+            try:
+                alt_spki = SubjectPublicKeyInfoLoose.load(e_spki.value_octets, strict=False)
+                det.append(f"[STRUCT] catalyst issuer alt SPKI.algorithm OID: {alt_spki['algorithm']['algorithm'].dotted}")
+                det.append("[FEAT] OK catalyst issuer alt SPKI hint")
+                return True, CatalystInfo(False, False, None, None, None)
+            except Exception as ex:
+                det.append(f"[STRUCT] FAIL catalyst issuer alt SPKI DER 파싱 실패: {ex}")
+                return False, CatalystInfo(True, False, None, None, None)
         det.append("[STRUCT] FAIL catalyst malformed: 2.5.29.73 과 2.5.29.74가 쌍으로 필요")
         return False, CatalystInfo(True, False, None, None, None)
 
@@ -619,9 +650,10 @@ def _extract_catalyst_info(exts: List[ExtItem], prof: Profiles, det: List[str]) 
         return False, CatalystInfo(True, False, None, None, None)
 
     det.append(f"[STRUCT] altSignatureValue payload len: {len(alt_sig_payload)}")
-    det.append("[FEAT] OK catalyst 구조/필드 정합 (서명검증은 체인검증으로 대체)")
+    det.append("[FEAT] OK catalyst 구조/필드 정합 (issuer alt SPKI로 직접 검증 예정)")
     return True, CatalystInfo(True, True, e_spki.value_octets, alt_alg, alt_sig_payload)
-# Catalyst alt certificate reconstruction
+
+
 def _filter_extensions_for_alt_tbs(exts_raw: Optional[Any]) -> Optional[Any]:
     """
     Filter out altSignatureValue extension from extensions for alt TBS reconstruction.
@@ -675,22 +707,15 @@ def _filter_extensions_for_alt_tbs(exts_raw: Optional[Any]) -> Optional[Any]:
         return exts_raw
 
 
-def _reconstruct_catalyst_alt_cert(
+def _build_catalyst_alt_tbs_der(
     base_cert_der: bytes,
     alt_alg: AlgorithmIdentifierLoose,
-    alt_sig_payload: bytes,
     alt_subject_spki_der: bytes,
     det: List[str],
 ) -> Tuple[bool, Optional[bytes]]:
     """
-    Catalyst 확장의 altSignatureAlgorithm + altSignatureValue를 검증하기 위해
-    base cert의 바깥 signatureAlgorithm / tbs.signature / signatureValue를 alt로 바꾼
-    '가상 인증서' DER를 만든다.
-
-    주의:
-    - OpenSSL verify는 issuer의 SPKI로 leaf 서명을 검증한다.
-      따라서 issuer가 alt 알고리즘을 검증할 수 있는 키를 제공하지 않으면 실패할 수 있다.
-    - altSignatureValue 확장은 TBS에서 제외되어야 한다 (서명 대상에서 제외).
+    Catalyst alternative signature 검증용 pre-TBS DER를 재구성한다.
+    RFC 9763에 따라 altSignatureValue 확장은 서명 대상에서 제외한다.
     """
     try:
         base = CertificateLoose.load(_maybe_unwrap_der_container(base_cert_der))
@@ -718,18 +743,197 @@ def _reconstruct_catalyst_alt_cert(
 
         delta_tbs = TBSCertificateLoose(tbs_map)
         delta_tbs_der = delta_tbs.dump()
-
-        alt_cert = CertificateLoose()
-        alt_cert["tbsCertificate"] = core.Any.load(delta_tbs_der)
-        alt_cert["signatureAlgorithm"] = alt_alg
-        alt_cert["signatureValue"] = core.BitString.load(_bitstring_der_from_payload(alt_sig_payload))
-        out_der = alt_cert.dump()
-
-        det.append(f"[CAT] reconstructed alt cert ready: alg={alt_alg['algorithm'].dotted} siglen={len(alt_sig_payload)}")
-        return True, out_der
+        det.append(f"[CAT] reconstructed alt TBS ready: alg={alt_alg['algorithm'].dotted}")
+        return True, delta_tbs_der
     except Exception as e:
-        det.append(f"[CAT] FAIL reconstruct alt cert: {e}")
+        det.append(f"[CAT] FAIL reconstruct alt TBS: {e}")
         return False, None
+
+
+def _openssl_env_for_verify(openssl_modules_dir: Optional[str], openssl_extra_path: Optional[str]) -> Dict[str, str]:
+    env = os.environ.copy()
+    if openssl_extra_path:
+        env["PATH"] = openssl_extra_path + os.pathsep + env.get("PATH", "")
+    if openssl_modules_dir:
+        env["OPENSSL_MODULES"] = openssl_modules_dir
+    return env
+
+
+def _run_openssl_pkeyutl_verify_raw(
+    openssl_path: str,
+    msg: bytes,
+    sig: bytes,
+    pubkey_der: bytes,
+    openssl_modules_dir: Optional[str],
+    openssl_extra_path: Optional[str],
+    disable_oqsprovider: bool,
+    det: List[str],
+) -> Tuple[bool, str]:
+    env = _openssl_env_for_verify(openssl_modules_dir, openssl_extra_path)
+
+    attempts: List[Tuple[str, List[str]]] = [("default", [])]
+    if openssl_modules_dir and not disable_oqsprovider:
+        attempts.append(
+            (
+                "oqsprovider",
+                [
+                    "-provider-path", openssl_modules_dir,
+                    "-provider", "default",
+                    "-provider", "oqsprovider",
+                ],
+            )
+        )
+
+    with tempfile.TemporaryDirectory(prefix="cat_verify_") as td:
+        msg_path = os.path.join(td, "msg.bin")
+        sig_path = os.path.join(td, "sig.bin")
+        pub_path = os.path.join(td, "pub.der")
+
+        with open(msg_path, "wb") as f:
+            f.write(msg)
+        with open(sig_path, "wb") as f:
+            f.write(sig)
+        with open(pub_path, "wb") as f:
+            f.write(pubkey_der)
+
+        for label, provider_args in attempts:
+            cmd = [
+                openssl_path or "openssl",
+                "pkeyutl",
+                *provider_args,
+                "-verify",
+                "-pubin",
+                "-inkey", pub_path,
+                "-keyform", "DER",
+                "-rawin",
+                "-in", msg_path,
+                "-sigfile", sig_path,
+            ]
+            cp = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            if cp.returncode == 0:
+                det.append(f"[CAT] verify_attempt={label} result=OK")
+                return True, label
+
+            det.append(f"[CAT] verify_attempt={label} result=FAIL")
+            if cp.stdout.strip():
+                det.append(f"[CAT] openssl stdout: {cp.stdout.strip()}")
+            if cp.stderr.strip():
+                det.append(f"[CAT] openssl stderr: {cp.stderr.strip()}")
+
+    return False, attempts[-1][0]
+
+
+def _find_subject_matches_in_store(subject_any: core.Any, chain_store_dir: str) -> List[bytes]:
+    target_key = _name_key_from_any(subject_any)
+    if not target_key:
+        return []
+
+    out: List[bytes] = []
+    for der in _load_all_der_certs_from_dir(chain_store_dir):
+        try:
+            cert = CertificateLoose.load(_maybe_unwrap_der_container(der))
+            tbs = TBSCertificateForExtLoose.load(cert["tbsCertificate"].dump())
+            if _name_key_from_any(tbs["subject"]) == target_key:
+                out.append(der)
+        except Exception:
+            continue
+    return out
+
+
+def _verify_catalyst_alt_signature(
+    base_cert_der: bytes,
+    cat_info: CatalystInfo,
+    chain_store_dir: str,
+    prof: Profiles,
+    openssl_path: str,
+    openssl_modules_dir: Optional[str],
+    openssl_extra_path: Optional[str],
+    disable_oqsprovider: bool,
+    pqc_chain_policy: str,
+    det: List[str],
+) -> bool:
+    try:
+        cert = CertificateLoose.load(_maybe_unwrap_der_container(base_cert_der))
+        tbs = TBSCertificateForExtLoose.load(cert["tbsCertificate"].dump())
+        issuer_any = tbs["issuer"]
+    except Exception as ex:
+        det.append(f"[CAT] FAIL leaf issuer 파싱 실패: {ex}")
+        return False
+
+    ok_tbs, alt_tbs_der = _build_catalyst_alt_tbs_der(
+        base_cert_der=base_cert_der,
+        alt_alg=cat_info.alt_alg,
+        alt_subject_spki_der=cat_info.alt_spki_der,
+        det=det,
+    )
+    if not ok_tbs or alt_tbs_der is None:
+        return False
+
+    issuer_candidates = _find_subject_matches_in_store(issuer_any, chain_store_dir)
+    if not issuer_candidates:
+        det.append("[CAT] FAIL catalyst issuer certificate not found in chain-store")
+        if pqc_chain_policy.upper() == "SKIP":
+            det.append("[CAT] SKIP pqc chain policy (issuer missing)")
+            return True
+        return False
+
+    o_spki = prof.ext_oids.get("catalyst_alt_spki", [])
+    chosen_issuer_der: Optional[bytes] = None
+    if len(issuer_candidates) > 1:
+        det.append(f"[CAT] WARN multiple issuer candidates in chain-store: {len(issuer_candidates)}")
+
+    for cand_der in issuer_candidates:
+        try:
+            cand_cert = CertificateLoose.load(_maybe_unwrap_der_container(cand_der))
+            cand_exts = _parse_extensions_from_cert(cand_cert, det=[])
+            if _find_ext_first(cand_exts, o_spki) is not None:
+                chosen_issuer_der = cand_der
+                break
+        except Exception:
+            continue
+
+    if chosen_issuer_der is None:
+        chosen_issuer_der = issuer_candidates[0]
+
+    issuer_cert = CertificateLoose.load(_maybe_unwrap_der_container(chosen_issuer_der))
+    issuer_exts = _parse_extensions_from_cert(issuer_cert, det=[])
+    issuer_alt_spki_ext = _find_ext_first(issuer_exts, o_spki)
+    if issuer_alt_spki_ext is None:
+        det.append("[CAT] FAIL issuer cert에 catalyst alt SPKI가 없음")
+        return False
+
+    try:
+        issuer_alt_spki = SubjectPublicKeyInfoLoose.load(
+            _maybe_unwrap_der_container(issuer_alt_spki_ext.value_octets),
+            strict=False,
+        )
+        issuer_alt_spki_der = issuer_alt_spki.dump()
+        det.append(f"[CAT] issuer alt SPKI.algorithm OID: {issuer_alt_spki['algorithm']['algorithm'].dotted}")
+    except Exception as ex:
+        det.append(f"[CAT] FAIL issuer alt SPKI DER 파싱 실패: {ex}")
+        return False
+
+    ok_verify, provider_used = _run_openssl_pkeyutl_verify_raw(
+        openssl_path=openssl_path,
+        msg=alt_tbs_der,
+        sig=cat_info.alt_sig_payload,
+        pubkey_der=issuer_alt_spki_der,
+        openssl_modules_dir=openssl_modules_dir,
+        openssl_extra_path=openssl_extra_path,
+        disable_oqsprovider=disable_oqsprovider,
+        det=det,
+    )
+    if ok_verify:
+        det.append(f"[CAT] OK catalyst alt signature verified via issuer alt SPKI provider={provider_used}")
+        det.append("[CAT] issuer alt SPKI authenticated by base certificate chain")
+        return True
+
+    if pqc_chain_policy.upper() == "SKIP":
+        det.append("[CAT] SKIP pqc chain policy (alt signature verify fail)")
+        return True
+
+    det.append("[CAT] FAIL catalyst alt signature verification failed")
+    return False
 
 
 
@@ -845,6 +1049,7 @@ def _name_key_from_any(anyv: core.Any) -> Optional[str]:
 
 def _load_all_der_certs_from_dir(dir_path: str) -> List[bytes]:
     ders: List[bytes] = []
+    seen: Set[bytes] = set()
     for root, _, files in os.walk(dir_path):
         for fn in files:
             if os.path.splitext(fn.lower())[1] not in (".der", ".crt", ".cer", ".pem"):
@@ -859,7 +1064,10 @@ def _load_all_der_certs_from_dir(dir_path: str) -> List[bytes]:
                     continue
                 try:
                     _ = CertificateLoose.load(_maybe_unwrap_der_container(der))
-                    ders.append(der)
+                    norm = _maybe_unwrap_der_container(der)
+                    if norm not in seen:
+                        seen.add(norm)
+                        ders.append(der)
                 except Exception:
                     continue
     return ders
@@ -1485,6 +1693,7 @@ def check_one_der_block(
         ok_chain_base = run_chain_verify_openssl_if_enabled(
             det=det,
             leaf_cert_der=der,
+            verify_label="base certificate",
             chain_store_dir=chain_store,
             allow_selfsigned_leaf=allow_selfsigned_leaf,
             max_depth=chain_max_depth,
@@ -1505,41 +1714,23 @@ def check_one_der_block(
             chain_status = "FAIL"
 
         # catalyst altSignature 검증
-        # - altSignatureAlgorithm + altSignatureValue를 기반으로 가상 leaf를 재구성하고,
-        #   동일한 chain-store로 OpenSSL verify를 한 번 더 수행한다.
+        # - leaf의 alt TBS를 재구성하고,
+        #   issuer cert에 실린 catalyst alt SPKI로 raw verify를 수행한다.
         if cat_info.present and cat_info.complete and cat_info.alt_alg and cat_info.alt_spki_der and cat_info.alt_sig_payload:
-            ok_alt, alt_cert_der = _reconstruct_catalyst_alt_cert(
+            ok_alt = _verify_catalyst_alt_signature(
                 base_cert_der=der,
-                alt_alg=cat_info.alt_alg,
-                alt_sig_payload=cat_info.alt_sig_payload,
-                alt_subject_spki_der=cat_info.alt_spki_der,
+                cat_info=cat_info,
+                chain_store_dir=chain_store,
+                prof=prof,
+                openssl_path=chain_openssl or "openssl",
+                openssl_modules_dir=openssl_modules_dir,
+                openssl_extra_path=openssl_extra_path,
+                disable_oqsprovider=disable_oqsprovider,
+                pqc_chain_policy=pqc_chain_policy,
                 det=det,
             )
-            if ok_alt and alt_cert_der is not None:
-                det.append("[CHAIN] verify catalyst reconstructed alt certificate")
-                ok_chain_alt = run_chain_verify_openssl_if_enabled(
-                    det=det,
-                    leaf_cert_der=alt_cert_der,
-                    chain_store_dir=chain_store,
-                    allow_selfsigned_leaf=allow_selfsigned_leaf,
-                    max_depth=chain_max_depth,
-                    openssl_path=chain_openssl or "openssl",
-                    composite_sig_oids=composite_oids,
-                    composite_spki_oids=composite_oids,
-                    openssl_modules_dir=openssl_modules_dir,
-                    openssl_extra_path=openssl_extra_path,
-                    disable_oqsprovider=disable_oqsprovider,
-                    pqc_chain_policy=pqc_chain_policy,
-                    composite_chain_policy=composite_chain_policy,
-                    pqc_sig_oids=pqc_oids,
-                    pqc_spki_oids=pqc_oids,
-                    selection_mode="issuer-walk",
-                    show_chain=show_chain,
-                )
-                if not ok_chain_alt:
-                    chain_status = "FAIL"
-                    feat_status = "FAIL"
-            else:
+            if not ok_alt:
+                chain_status = "FAIL"
                 feat_status = "FAIL"
 
         if delta_der is not None:
@@ -1547,6 +1738,7 @@ def check_one_der_block(
             ok_chain_delta = run_chain_verify_openssl_if_enabled(
                 det=det,
                 leaf_cert_der=delta_der,
+                verify_label="reconstructed delta certificate",
                 chain_store_dir=chain_store,
                 allow_selfsigned_leaf=allow_selfsigned_leaf,
                 max_depth=chain_max_depth,
@@ -1575,6 +1767,7 @@ def check_one_der_block(
             ok_chain_peer = run_chain_verify_openssl_if_enabled(
                 det=det,
                 leaf_cert_der=bound_peer_der,
+                verify_label="bound peer certificate",
                 chain_store_dir=chain_store,
                 allow_selfsigned_leaf=peer_allow_selfsigned,
                 max_depth=chain_max_depth,

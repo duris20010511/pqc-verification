@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+tmp_case_*/
+tmp_ascii_temp/
+testcases_outer_classic/**/_debug/
+testcases_outer_classic/**/chain_store/keys/
+testcases_outer_classic/**/*_key.pem
