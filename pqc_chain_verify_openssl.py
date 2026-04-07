@@ -29,6 +29,7 @@ class _SubjectPublicKeyInfoLoose(core.Sequence):
 class ChainVerifyResult:
     ok: bool
     status: str  # OK, FAIL, SKIP
+    provider_used: str
     details: List[str]
 
 
@@ -255,8 +256,6 @@ def _build_chain_by_issuer_walk(
     leaf_tbs = leaf["tbs_certificate"]
     cur_issuer = leaf_tbs["issuer"]
 
-    cur_cert = leaf
-
     det.append(f"[CHAIN] leaf subject: {_name_str(leaf_tbs['subject'])}")
     det.append(f"[CHAIN] leaf issuer: {_name_str(cur_issuer)}")
 
@@ -278,28 +277,10 @@ def _build_chain_by_issuer_walk(
             det.append(f"[CHAIN] subject_map keys: {len(subject_map)}")
             return [], []
 
-        # If multiple issuer candidates share the same subject DN, pick one
-        # whose SPKI algorithm matches the expected issuer SPKI for the current cert's signature.
-        sig_oid = _sig_oid_dotted(cur_cert)
-        expected_spki_oid = _expected_issuer_spki_from_sig(sig_oid)
-
-        chosen_der: Optional[bytes] = None
+        chosen_der = candidates[0]
         if len(candidates) > 1:
-            det.append(f"[CHAIN] WARN multiple issuer candidates: {len(candidates)} (sig_oid={sig_oid} expected_issuer_spki={expected_spki_oid})")
-            for cand_der in candidates:
-                cand = _load_cert(cand_der)
-                if not cand:
-                    continue
-                cand_spki = _spki_oid_dotted(cand)
-                if expected_spki_oid and cand_spki == expected_spki_oid:
-                    chosen_der = cand_der
-                    det.append(f"[CHAIN] pick issuer candidate by SPKI match: {cand_spki}")
-                    break
-
-        if chosen_der is None:
-            chosen_der = candidates[0]
-            if len(candidates) > 1:
-                det.append(f"[CHAIN] pick issuer candidate by fallback: spki={_spki_oid_dotted(_load_cert(chosen_der)) if _load_cert(chosen_der) else '<parse-fail>'}")
+            det.append(f"[CHAIN] WARN multiple issuer candidates: {len(candidates)}")
+            det.append("[CHAIN] pick issuer candidate by first subject match")
 
         chosen = _load_cert(chosen_der)
         if not chosen:
@@ -320,8 +301,6 @@ def _build_chain_by_issuer_walk(
 
         # intermediate
         selected_inters.append(chosen_der)
-
-        cur_cert = chosen
 
         nxt_key = iss_key
         if not nxt_key:
@@ -405,7 +384,7 @@ def verify_chain_openssl(
 
     if not store_dir or not os.path.isdir(store_dir):
         det.append(f"[CHAIN] FAIL store_dir not found or not a directory: {store_dir!r}")
-        return ChainVerifyResult(False, "FAIL", det)
+        return ChainVerifyResult(False, "FAIL", "none", det)
 
     store_ders = _read_all_candidate_cert_der_from_dir(store_dir)
     det.append(f"[CHAIN] store certs loaded: {len(store_ders)}")
@@ -462,7 +441,7 @@ def verify_chain_openssl(
     if _cert_subject_issuer_equal(leaf_cert_der):
         if not allow_selfsigned_leaf:
             det.append("[CHAIN] FAIL leaf is self-signed but not allowed")
-            return ChainVerifyResult(False, "FAIL", det)
+            return ChainVerifyResult(False, "FAIL", "none", det)
 
         with tempfile.TemporaryDirectory(prefix="chainv_") as td:
             leaf_pem = os.path.join(td, "leaf.pem")
@@ -482,13 +461,16 @@ def verify_chain_openssl(
 
             if rc == 0:
                 det.append("[CHAIN] OK leaf is self-signed and verifies (allowed)")
-                return ChainVerifyResult(True, "OK", det)
+                det.append(f"[CHAIN] provider_used={_used}")
+                return ChainVerifyResult(True, "OK", _used, det)
 
             det.append("[CHAIN] FAIL self-signed leaf verification failed")
             if pqc_chain_policy.upper() == "SKIP":
                 det.append("[CHAIN] SKIP pqc chain policy (self-signed verify fail)")
-                return ChainVerifyResult(True, "SKIP", det)
-            return ChainVerifyResult(False, "FAIL", det)
+                det.append(f"[CHAIN] provider_used={_used}")
+                return ChainVerifyResult(True, "SKIP", _used, det)
+            det.append(f"[CHAIN] provider_used={_used}")
+            return ChainVerifyResult(False, "FAIL", _used, det)
 
     # issuer-walk chain selection
     selected_roots, selected_inters = _build_chain_by_issuer_walk(
@@ -499,8 +481,8 @@ def verify_chain_openssl(
         det.append("[CHAIN] FAIL issuer missing in local store")
         if pqc_chain_policy.upper() == "SKIP":
             det.append("[CHAIN] SKIP pqc chain policy (issuer missing)")
-            return ChainVerifyResult(True, "SKIP", det)
-        return ChainVerifyResult(False, "FAIL", det)
+            return ChainVerifyResult(True, "SKIP", "none", det)
+        return ChainVerifyResult(False, "FAIL", "none", det)
 
     det.append(f"[CHAIN] selected chain intermediates: {len(selected_inters)}")
 
@@ -532,11 +514,14 @@ def verify_chain_openssl(
 
         if rc == 0:
             det.append("[CHAIN] OK chain verification")
-            return ChainVerifyResult(True, "OK", det)
+            det.append(f"[CHAIN] provider_used={_used}")
+            return ChainVerifyResult(True, "OK", _used, det)
 
         det.append("[CHAIN] FAIL chain verification")
         if pqc_chain_policy.upper() == "SKIP":
             det.append("[CHAIN] SKIP pqc chain policy (verify fail)")
-            return ChainVerifyResult(True, "SKIP", det)
+            det.append(f"[CHAIN] provider_used={_used}")
+            return ChainVerifyResult(True, "SKIP", _used, det)
 
-        return ChainVerifyResult(False, "FAIL", det)
+        det.append(f"[CHAIN] provider_used={_used}")
+        return ChainVerifyResult(False, "FAIL", _used, det)
